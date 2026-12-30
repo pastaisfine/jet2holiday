@@ -1,0 +1,1 @@
+import{e as s,au as a,o as n,c as r,B as o}from"./UqoQwKz7.js";import"./BB5WE-E9.js";const c={class:"grid min-h-[60vh] place-items-center text-sm text-[var(--muted)]"},d=s({__name:"index",async setup(i){let e,t;return[e,t]=a(()=>o("/setup/step1",{replace:!0})),await e,t(),(p,_)=>(n(),r("div",c," Redirecting to trip setup… "))}});export{d as default};

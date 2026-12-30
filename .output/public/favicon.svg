@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="jet2holiday">
+  <title>jet2holiday</title>
+  <rect width="64" height="64" rx="12" fill="#11170F" />
+  <circle cx="46" cy="17" r="5.5" fill="#C9B235" />
+  <path fill="#FDFCF3" d="M26 15 L47 49 L5 49 Z" />
+  <path fill="#C9B235" d="M3 49 C16 43 27 45 37 48 C47 51 55 47 58 39 L58 47 C55 55 47 59 37 56 C27 53 16 51 3 57 Z" />
+</svg>
