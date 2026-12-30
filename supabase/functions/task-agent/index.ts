@@ -1,157 +1,144 @@
 import "jsr:@supabase/functions-js/edge-runtime.d.ts";
+import {
+  corsHeaders,
+  handleCors,
+  jsonResponse,
+  requireAuth,
+} from "../_shared/auth.ts";
+import {
+  callGemini,
+  stripJsonFence,
+  type GeminiPart,
+} from "../_shared/gemini.ts";
 
 /**
- * Turns a member's free-text "what's still to do" into a draft task list.
+ * Turns a member's free-text (or voice audio) "what's still to do" into a
+ * draft task list.
  *
  * The draft is a suggestion, never a write: the client shows it for review and
- * commits it as trip_tasks rows itself, under the member's own session. That
- * is why this function needs no service-role key — it never touches the
- * database, and the only thing it spends is a Gemini call.
- *
- * Access is therefore the whole security story here. It used to accept the
- * publishable anon key with no identity check and CORS `*`, which meant anyone
- * who saw the URL could drive Gemini at this project's expense. It now
- * requires a real session and refuses callers who are not in the trip the
- * message is about.
+ * commits it as trip_tasks rows itself, under the member's own session.
  */
-
-const CORS = {
-  "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type",
-};
-
-// Same ordering as generate-trip and preference, from a live probe of this
-// project's key (2026-09-29):
-//   gemini-3.5-flash         200, ~2.5s  — works
-//   gemini-flash-lite-latest 200, ~0.9s  — works, fastest
-//   gemini-3.6-flash         503 overloaded
-//   gemini-flash-latest      hangs past 25s
-//   gemini-3.1-pro-preview   429, separate tier with no quota on this plan
-//
-// This used to hardcode gemini-3.6-flash, the one currently overloaded, so
-// task parsing failed on every call.
-const GEMINI_MODELS = [
-  "gemini-3.5-flash",
-  "gemini-flash-lite",
-  "gemini-3.6-flash",
-  "gemini-3.8-flash",
-];
 
 const MAX_TASKS = 5;
 
 type Member = { username: string };
-
 type DraftTask = { title: string; description: string; assignee: string | null };
 
-const json = (body: unknown, status = 200) =>
-  new Response(JSON.stringify(body), {
-    status,
-    headers: { ...CORS, "Content-Type": "application/json" },
-  });
+const TASK_ARRAY_SCHEMA = {
+  type: "ARRAY",
+  items: {
+    type: "OBJECT",
+    properties: {
+      title: { type: "STRING" },
+      description: { type: "STRING" },
+      assignee: { type: "STRING", nullable: true },
+    },
+    required: ["title", "description"],
+  },
+};
 
-/**
- * Reassembles SSE frames from an arbitrarily chunked byte stream.
- *
- * Two things this has to get right, both learned the hard way:
- *
- *  - `chunk.split("\n")` per read drops any frame that straddles a chunk
- *    boundary, which silently loses the `result` frame and reaches the client
- *    as an empty list after a successful parse. The tail is carried into the
- *    next read instead.
- *
- *  - Google's SSE arrives with CRLF line endings. A CRLF stream is
- *    `...\r\n\r\n...`, which does NOT contain the substring `\n\n`, so a
- *    boundary search on `\n\n` finds nothing at all and the whole response is
- *    discarded without a word of error. Line endings are therefore normalised
- *    before framing.
- *
- * Only the two-character `\r\n` is replaced, so a lone `\r` left dangling at a
- * chunk boundary survives until its `\n` arrives and is normalised then.
- */
-function drainSseEvents(input: string) {
-  const buffer = input.replace(/\r\n/g, "\n");
-  const events: unknown[] = [];
-  const boundary = buffer.lastIndexOf("\n\n");
-  if (boundary === -1) return { events, rest: buffer };
+const VOICE_TASK_SCHEMA = {
+  type: "OBJECT",
+  properties: {
+    transcript: { type: "STRING" },
+    tasks: TASK_ARRAY_SCHEMA,
+  },
+  required: ["transcript", "tasks"],
+};
 
-  const complete = buffer.slice(0, boundary);
-  const rest = buffer.slice(boundary + 2);
-
-  for (const frame of complete.split("\n\n")) {
-    const line = frame.split("\n").find((l) => l.startsWith("data:"));
-    if (!line) continue;
-    const payload = line.slice(5).trim();
-    if (!payload || payload === "[DONE]") continue;
-    try {
-      events.push(JSON.parse(payload));
-    } catch {
-      // A complete-but-unparseable frame is not a reason to abandon the rest
-      // of the stream; the result may still arrive after it.
-    }
-  }
-  return { events, rest };
+function sanitizeTasks(
+  arr: unknown[],
+  rosterNames: Set<string>,
+): DraftTask[] {
+  return arr
+    .filter((t): t is Record<string, unknown> => {
+      if (typeof t !== "object" || t === null) return false;
+      const rec = t as Record<string, unknown>;
+      return typeof rec.title === "string" && rec.title.trim().length > 0;
+    })
+    .map((t) => {
+      const raw = typeof t.assignee === "string" ? t.assignee.trim() : "";
+      return {
+        title: String(t.title).trim(),
+        description: typeof t.description === "string" ? t.description.trim() : "",
+        assignee: raw && rosterNames.has(raw.toLowerCase()) ? raw : null,
+      };
+    })
+    .slice(0, MAX_TASKS);
 }
 
 Deno.serve(async (req: Request) => {
-  if (req.method === "OPTIONS") {
-    return new Response("ok", { headers: CORS });
-  }
+  const cors = handleCors(req);
+  if (cors) return cors;
 
   const GEMINI_API_KEY = Deno.env.get("GEMINI_API_KEY");
   if (!GEMINI_API_KEY) {
-    return json({ error: "GEMINI_API_KEY is not configured on this server" }, 500);
+    return jsonResponse(
+      { error: "GEMINI_API_KEY is not configured on this server" },
+      500,
+    );
   }
 
   const SUPABASE_URL = Deno.env.get("SUPABASE_URL");
   const SUPABASE_ANON_KEY = Deno.env.get("SUPABASE_ANON_KEY");
   if (!SUPABASE_URL || !SUPABASE_ANON_KEY) {
-    return json({ error: "Supabase credentials not configured" }, 500);
+    return jsonResponse({ error: "Supabase credentials not configured" }, 500);
   }
 
-  // Identity comes from the verified session, never from the body.
-  const authHeader = req.headers.get("Authorization") || "";
-  const jwt = authHeader.replace(/^Bearer\s+/i, "");
-  if (!jwt || jwt === Deno.env.get("SUPABASE_ANON_KEY")) {
-    return json({ error: "Unauthorized" }, 401);
-  }
+  const auth = await requireAuth(req);
+  if (!auth.ok) return auth.response;
+  const { userId, jwt } = auth;
 
-  let userId: string;
-  try {
-    const userRes = await fetch(`${SUPABASE_URL}/auth/v1/user`, {
-      headers: { Authorization: `Bearer ${jwt}`, apikey: SUPABASE_ANON_KEY },
-    });
-    if (!userRes.ok) return json({ error: "Unauthorized" }, 401);
-    const userData = await userRes.json();
-    userId = userData?.id;
-    if (!userId) return json({ error: "Unauthorized" }, 401);
-  } catch {
-    return json({ error: "Unauthorized" }, 401);
-  }
-
-  let body: any;
+  let body: {
+    message?: string;
+    audioBase64?: string;
+    audioMimeType?: string;
+    stream?: boolean;
+    tripContext?: {
+      tripId?: string;
+      destination?: string;
+      self?: string;
+      members?: Member[];
+    };
+  };
   try {
     body = await req.json();
   } catch {
-    return json({ error: "Invalid JSON body" }, 400);
+    return jsonResponse({ error: "Invalid JSON body" }, 400);
   }
 
-  const message: string = body?.message ?? "";
-  const tripContext: Record<string, unknown> = body?.tripContext ?? {};
-  const tripId: string = (tripContext?.tripId || "").trim();
-  const destination: string = tripContext?.destination || "their destination";
-  const self: string = (tripContext?.self || "").trim();
-  const claimedMembers: Member[] = Array.isArray(tripContext?.members) ? tripContext.members : [];
+  const message = typeof body?.message === "string" ? body.message.trim() : "";
+  const audioBase64 =
+    typeof body?.audioBase64 === "string" ? body.audioBase64.trim() : "";
+  const audioMimeType =
+    typeof body?.audioMimeType === "string" && body.audioMimeType.trim()
+      ? body.audioMimeType.trim()
+      : "audio/webm";
+  const isVoiceMode = audioBase64.length > 0;
 
-  if (!message || typeof message !== "string" || message.trim().length === 0) {
-    return json({ error: "message is required and must be a non-empty string" }, 400);
+  if (!message && !isVoiceMode) {
+    return jsonResponse(
+      { error: "message or audioBase64 is required" },
+      400,
+    );
   }
 
-  // Membership is checked before anything else: a non-member must not be able
-  // to spend this project's Gemini quota, nor have a trip's roster disclosed
-  // back to them in the prompt.
+  const tripContext = body?.tripContext ?? {};
+  const tripId = typeof tripContext.tripId === "string" ? tripContext.tripId.trim() : "";
+  const destination =
+    typeof tripContext.destination === "string" && tripContext.destination.trim()
+      ? tripContext.destination.trim()
+      : "their destination";
+  const self = typeof tripContext.self === "string" ? tripContext.self.trim() : "";
+  const claimedMembers: Member[] = Array.isArray(tripContext.members)
+    ? tripContext.members
+    : [];
+
+  // Membership check before spending Gemini quota.
   let members: Member[] = [];
   if (tripId) {
-    let rows: { user_id: string; profiles: { username: string } | null }[] | null = null;
+    let rows: { user_id: string; profiles: { username: string } | null }[] | null =
+      null;
     try {
       const membersRes = await fetch(
         `${SUPABASE_URL}/rest/v1/trip_members?trip_id=eq.${encodeURIComponent(tripId)}` +
@@ -160,50 +147,46 @@ Deno.serve(async (req: Request) => {
       );
       if (membersRes.ok) rows = await membersRes.json();
     } catch {
-      // Treated as "could not confirm", which denies below rather than allows.
+      // Treated as unconfirmed -> denied below.
     }
 
-    // Authoritative check is on the caller's user id, not on a name from the
-    // body: a self-asserted username is not evidence of membership.
     const isMember = (rows || []).some((r) => r.user_id === userId);
     if (!isMember) {
-      return json({ error: "You are not a member of this trip." }, 403);
+      return jsonResponse({ error: "You are not a member of this trip." }, 403);
     }
     members = (rows || [])
       .map((r) => ({ username: r.profiles?.username || "" }))
       .filter((m) => m.username);
   }
 
-  const roster = members.length > 0
-    ? members
-    : claimedMembers.filter(
-      (m) => typeof m?.username === "string" && m.username.trim().length > 0,
-    );
+  const roster =
+    members.length > 0
+      ? members
+      : claimedMembers.filter(
+          (m) => typeof m?.username === "string" && m.username.trim().length > 0,
+        );
+  const rosterNames = new Set(roster.map((m) => m.username.trim().toLowerCase()));
 
-  const encoder = new TextEncoder();
-  const stream = new ReadableStream({
-    async start(controller) {
-      const sendLog = (msg: string) => {
-        controller.enqueue(encoder.encode(`data: ${JSON.stringify({ type: "log", message: msg })}\n\n`));
-      };
-      const sendResult = (tasks: DraftTask[]) => {
-        controller.enqueue(encoder.encode(`data: ${JSON.stringify({ type: "result", tasks })}\n\n`));
-      };
-      const sendError = (err: string) => {
-        controller.enqueue(encoder.encode(`data: ${JSON.stringify({ type: "error", error: err })}\n\n`));
-      };
+  const rosterLine =
+    roster.length > 0
+      ? `People on this trip: ${roster.map((m) => m.username).join(", ")}`
+      : "The roster of people on this trip was not supplied.";
+  const whoIsAsking = self ? `${self} is writing.` : "";
 
-      try {
-        sendLog("Initializing task parsing...");
-        sendLog(`Using destination context: ${destination}`);
-        sendLog("Constructing prompt for Gemini API...");
+  const runExtraction = async (onLog?: (msg: string) => void) => {
+    onLog?.("Initializing task parsing...");
+    onLog?.(`Using destination context: ${destination}`);
 
-        const rosterLine = roster.length > 0
-          ? `People on this trip: ${roster.map((m) => m.username).join(", ")}`
-          : "The roster of people on this trip was not supplied.";
-        const whoIsAsking = self ? `${self} is writing.` : "";
-
-        const systemInstruction = `You are a travel task extractor for a group trip planning app.
+    const systemInstruction = isVoiceMode
+      ? `You are a travel task extractor for a group trip planning app.
+Listen to the audio recording from a trip group member, transcribe it accurately into "transcript", and extract up to ${MAX_TASKS} actionable tasks into "tasks".
+Output JSON object: {"transcript":"...","tasks":[{"title":"Short action phrase","description":"One sentence of context","assignee":null}]}
+Rules:
+- Always return valid JSON matching the schema. Never return an empty tasks array if the audio mentions something unbooked or unresolved.
+- "assignee" must be either null or EXACTLY one of the usernames listed below, spelled the same way. Leave it null unless someone is clearly named.
+${rosterLine}
+${whoIsAsking}`
+      : `You are a travel task extractor for a group trip planning app.
 Your ONLY job: read a message from a trip group member and return a JSON array of tasks.
 You MUST always return a JSON array. Never return empty if the message clearly mentions something unbooked or unresolved.
 Output format: [{"title":"Short action phrase","description":"One sentence of context","assignee":null}]
@@ -212,9 +195,18 @@ Rules: max ${MAX_TASKS} tasks, no prose, no markdown, no code fences — just th
 ${rosterLine}
 ${whoIsAsking}`;
 
-        const userPrompt = `Trip destination: ${destination}
+    const parts: GeminiPart[] = isVoiceMode
+      ? [
+          { inline_data: { mime_type: audioMimeType, data: audioBase64 } },
+          {
+            text: `Trip destination: ${destination}\n${message ? `Additional note: "${message}"\n` : ""}Transcribe the audio and extract all unbooked/unresolved travel tasks as JSON now.`,
+          },
+        ]
+      : [
+          {
+            text: `Trip destination: ${destination}
 
-Member's message: "${message.trim()}"
+Member's message: "${message}"
 
 The message above mentions things that haven't been done yet. Extract each one as a task.
 Examples of tasks to extract:
@@ -222,194 +214,108 @@ Examples of tasks to extract:
 - "flights not booked" → {"title":"Book flights","description":"Find and book return flights for all members.","assignee":null}
 - "sort out food spots" → {"title":"Research food spots","description":"Find recommended restaurants and food spots to visit.","assignee":null}
 
-Return the JSON array now:`;
-
-        sendLog("Calling Gemini API streamGenerateContent...");
-
-        const geminiBody = JSON.stringify({
-          system_instruction: { parts: [{ text: systemInstruction }] },
-          contents: [{ role: "user", parts: [{ text: userPrompt }] }],
-          generationConfig: {
-            temperature: 0.1,
-            maxOutputTokens: 4096,
+Return the JSON array now:`,
           },
-        });
+        ];
 
-        let geminiRes: Response | null = null;
-        const perModel: string[] = [];
+    onLog?.(
+      isVoiceMode
+        ? "Transcribing voice note and extracting tasks in one Gemini call..."
+        : "Calling Gemini API...",
+    );
 
-        for (const model of GEMINI_MODELS) {
-          try {
-            const res = await fetch(
-              `https://generativelanguage.googleapis.com/v1beta/models/${model}:streamGenerateContent?alt=sse&key=${GEMINI_API_KEY}`,
-              {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                signal: AbortSignal.timeout(45_000),
-                body: geminiBody,
-              }
-            );
+    const result = await callGemini({
+      apiKey: GEMINI_API_KEY,
+      systemInstruction,
+      parts,
+      temperature: 0.1,
+      maxOutputTokens: 2048,
+      responseSchema: isVoiceMode ? VOICE_TASK_SCHEMA : TASK_ARRAY_SCHEMA,
+      logPrefix: "[task-agent]",
+    });
 
-            if (res.ok) {
-              geminiRes = res;
-              perModel.push(`${model}: ok`);
-              break;
-            }
+    onLog?.(`Received structured response from ${result.model}.`);
 
-            // 404/403 is permanent for this key; 503/429 is capacity and worth
-            // a second try before moving on.
-            const permanent = res.status === 404 || res.status === 403;
-            const transient = res.status === 503 || res.status === 429;
-            perModel.push(
-              `${model}: ${res.status}${permanent ? " (unavailable)" : transient ? " (overloaded)" : ""}`
-            );
-            sendLog(`Model ${model} returned ${res.status}, trying next...`);
-            if (!transient) continue;
+    const parsed = JSON.parse(stripJsonFence(result.text));
+    if (isVoiceMode) {
+      const rec = (parsed && typeof parsed === "object" ? parsed : {}) as Record<
+        string,
+        unknown
+      >;
+      const transcript =
+        typeof rec.transcript === "string" ? rec.transcript.trim() : "";
+      const tasks = Array.isArray(rec.tasks)
+        ? sanitizeTasks(rec.tasks, rosterNames)
+        : [];
+      onLog?.(`Parsed ${tasks.length} tasks successfully.`);
+      return { transcript, tasks };
+    }
 
-            await new Promise((resolve) => setTimeout(resolve, 1500));
-            const retry = await fetch(
-              `https://generativelanguage.googleapis.com/v1beta/models/${model}:streamGenerateContent?alt=sse&key=${GEMINI_API_KEY}`,
-              {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                signal: AbortSignal.timeout(45_000),
-                body: geminiBody,
-              }
-            );
-            if (retry.ok) {
-              geminiRes = retry;
-              perModel.push(`${model}: ok on retry`);
-              break;
-            }
-            perModel.push(`${model}: ${retry.status} on retry`);
-          } catch (err) {
-            perModel.push(`${model}: exception ${String(err).slice(0, 60)}`);
-          }
-        }
+    const tasks = Array.isArray(parsed)
+      ? sanitizeTasks(parsed, rosterNames)
+      : [];
+    onLog?.(`Parsed ${tasks.length} tasks successfully.`);
+    return { transcript: undefined as string | undefined, tasks };
+  };
 
-        if (!geminiRes) {
-          sendError(
-            `Gemini unavailable across ${GEMINI_MODELS.length} models. Per-model: ${perModel.join(" | ")}`
-          );
-          controller.close();
-          return;
-        }
+  // Support plain JSON response when explicitly requested (e.g. voice-to-tasks
+  // clients), while keeping SSE streaming as the default for full backwards
+  // compatibility with src/services/taskAgent.js.
+  const wantsJson =
+    body?.stream === false ||
+    (req.headers.get("Accept") || "").includes("application/json") &&
+      !(req.headers.get("Accept") || "").includes("text/event-stream");
 
-        sendLog(`Streaming from Gemini (${perModel[perModel.length - 1]})...`);
-        let rawText = "";
-        let buffer = "";
+  if (wantsJson) {
+    try {
+      const { transcript, tasks } = await runExtraction();
+      return jsonResponse(
+        transcript !== undefined ? { transcript, tasks } : { tasks },
+      );
+    } catch (err) {
+      return jsonResponse(
+        { error: err instanceof Error ? err.message : String(err) },
+        502,
+      );
+    }
+  }
 
-        const reader = geminiRes.body!.getReader();
-        const decoder = new TextDecoder();
+  const encoder = new TextEncoder();
+  const stream = new ReadableStream({
+    async start(controller) {
+      const sendLog = (msg: string) => {
+        controller.enqueue(
+          encoder.encode(`data: ${JSON.stringify({ type: "log", message: msg })}\n\n`),
+        );
+      };
+      const sendResult = (tasks: DraftTask[], transcript?: string) => {
+        const payload: Record<string, unknown> = { type: "result", tasks };
+        if (transcript !== undefined) payload.transcript = transcript;
+        controller.enqueue(encoder.encode(`data: ${JSON.stringify(payload)}\n\n`));
+      };
+      const sendError = (err: string) => {
+        controller.enqueue(
+          encoder.encode(`data: ${JSON.stringify({ type: "error", error: err })}\n\n`),
+        );
+      };
 
-        for (;;) {
-          const { value, done } = await reader.read();
-          if (done) break;
-          if (!value) continue;
-
-          buffer += decoder.decode(value, { stream: true });
-          const { events, rest } = drainSseEvents(buffer);
-          buffer = rest;
-
-          for (const event of events) {
-            const rec = event as Record<string, any>;
-            const textChunk = rec?.candidates?.[0]?.content?.parts?.[0]?.text ?? "";
-            if (textChunk) {
-              rawText += textChunk;
-              sendLog(`Received AI chunk: ${textChunk.replace(/\n/g, "\\n")}`);
-            }
-          }
-        }
-
-        sendLog("Finished receiving AI response.");
-        sendLog("Parsing JSON tasks from response...");
-
-        if (!rawText) {
-          sendError("Gemini returned no text.");
-          controller.close();
-          return;
-        }
-
-        // The model's `assignee` is a guess read out of a prompt. Only names
-        // that are actually on this trip's roster survive; anything invented
-        // becomes null, which the client writes as an open task. A dropped
-        // assignment is recoverable, a task owned by a stranger is not.
-        const rosterNames = new Set(roster.map((m) => m.username.trim().toLowerCase()));
-
-        const sanitize = (arr: unknown[]): DraftTask[] =>
-          arr
-            .filter((t): t is Record<string, unknown> => {
-              if (typeof t !== "object" || t === null) return false;
-              const rec = t as Record<string, unknown>;
-              return typeof rec.title === "string" && rec.title.trim().length > 0;
-            })
-            .map((t) => {
-              const raw = typeof t.assignee === "string" ? t.assignee.trim() : "";
-              return {
-                title: String(t.title).trim(),
-                description: typeof t.description === "string" ? t.description.trim() : "",
-                assignee: raw && rosterNames.has(raw.toLowerCase()) ? raw : null,
-              };
-            })
-            .slice(0, MAX_TASKS);
-
-        let tasks: DraftTask[] = [];
-        const cleaned = rawText.trim()
-          .replace(/^```(?:json)?\s*/i, "")
-          .replace(/\s*```$/i, "")
-          .trim();
-
-        try {
-          const parsed = JSON.parse(cleaned);
-          if (Array.isArray(parsed)) {
-            tasks = sanitize(parsed);
-          }
-        } catch {
-          const lastCloseBrace = cleaned.lastIndexOf("}");
-          if (lastCloseBrace !== -1) {
-            try {
-              const repaired = cleaned.slice(0, lastCloseBrace + 1) + "]";
-              const parsed = JSON.parse(repaired);
-              if (Array.isArray(parsed)) {
-                tasks = sanitize(parsed);
-              }
-            } catch {
-              // strategy 3
-            }
-          }
-          if (tasks.length === 0) {
-            const itemRegex =
-              /"title"\s*:\s*"([^"]+)"(?:\s*,\s*"description"\s*:\s*"([^"]*)")?(?:\s*,\s*"assignee"\s*:\s*(?:"([^"]*)"|null))?/g;
-            const matched: DraftTask[] = [];
-            let match;
-            while ((match = itemRegex.exec(cleaned)) !== null) {
-              const who = (match[3] || "").trim();
-              matched.push({
-                title: match[1].trim(),
-                description: (match[2] || "").trim(),
-                assignee: who && rosterNames.has(who.toLowerCase()) ? who : null,
-              });
-            }
-            tasks = matched.slice(0, MAX_TASKS);
-          }
-        }
-
-        sendLog(`Parsed ${tasks.length} tasks successfully.`);
-        sendResult(tasks);
-        controller.close();
+      try {
+        const { transcript, tasks } = await runExtraction(sendLog);
+        sendResult(tasks, transcript);
       } catch (err) {
-        sendError(String(err));
+        sendError(err instanceof Error ? err.message : String(err));
+      } finally {
         controller.close();
       }
-    }
+    },
   });
 
   return new Response(stream, {
     headers: {
-      ...CORS,
+      ...corsHeaders,
       "Content-Type": "text/event-stream",
       "Cache-Control": "no-cache",
-      "Connection": "keep-alive"
-    }
+      Connection: "keep-alive",
+    },
   });
 });

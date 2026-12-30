@@ -1,9 +1,31 @@
 import "jsr:@supabase/functions-js/edge-runtime.d.ts";
+import {
+  handleCors,
+  jsonResponse,
+  requireAuth,
+} from "../_shared/auth.ts";
 
-const CORS = {
-  "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type",
-};
+const CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes
+const CACHE_MAX_ENTRIES = 200;
+const cache = new Map<string, { expiresAt: number; payload: unknown }>();
+
+function getCached(key: string): unknown | null {
+  const entry = cache.get(key);
+  if (!entry) return null;
+  if (Date.now() > entry.expiresAt) {
+    cache.delete(key);
+    return null;
+  }
+  return entry.payload;
+}
+
+function setCached(key: string, payload: unknown) {
+  if (cache.size >= CACHE_MAX_ENTRIES) {
+    const oldestKey = cache.keys().next().value;
+    if (oldestKey !== undefined) cache.delete(oldestKey);
+  }
+  cache.set(key, { expiresAt: Date.now() + CACHE_TTL_MS, payload });
+}
 
 function getTodayString(): string {
   return new Date().toISOString().split("T")[0];
@@ -22,11 +44,19 @@ function addDays(dateStr: string, days: number): string {
 }
 
 Deno.serve(async (req: Request) => {
-  if (req.method === "OPTIONS") {
-    return new Response("ok", { headers: CORS });
-  }
+  const cors = handleCors(req);
+  if (cors) return cors;
+
+  const auth = await requireAuth(req);
+  if (!auth.ok) return auth.response;
 
   const SERP_API_KEY = Deno.env.get("SERP_API_KEY");
+  if (!SERP_API_KEY) {
+    return jsonResponse(
+      { error: "SERP_API_KEY not configured on server" },
+      503,
+    );
+  }
 
   try {
     const payload = await req.json().catch(() => ({}));
@@ -46,17 +76,28 @@ Deno.serve(async (req: Request) => {
       amenities = "",
     } = payload;
 
-    if (!SERP_API_KEY) {
-      return new Response(
-        JSON.stringify({
-          error: "SERP_API_KEY not configured on server",
-          fallback: true,
-        }),
-        {
-          status: 200,
-          headers: { ...CORS, "Content-Type": "application/json" },
-        }
-      );
+    const cacheKey = JSON.stringify({
+      type,
+      q: String(q).trim().toLowerCase(),
+      departure_id: String(departure_id).trim().toUpperCase(),
+      arrival_id: String(arrival_id).trim().toUpperCase(),
+      outbound_date,
+      return_date,
+      check_in_date,
+      check_out_date,
+      adults,
+      travel_class,
+      currency,
+      rating,
+      amenities,
+    });
+
+    const cached = getCached(cacheKey);
+    if (cached) {
+      return jsonResponse(cached, 200, {
+        "Cache-Control": "private, max-age=300",
+        "X-Cache": "HIT",
+      });
     }
 
     if (type === "flights") {
@@ -86,13 +127,15 @@ Deno.serve(async (req: Request) => {
       if (validReturn) params.set("return_date", validReturn);
       if (travel_class) params.set("travel_class", String(travel_class));
 
-      const res = await fetch(`https://serpapi.com/search.json?${params}`);
-      const data = await res.json();
+      const res = await fetch(`https://serpapi.com/search.json?${params}`, {
+        signal: AbortSignal.timeout(15_000),
+      });
+      const data = await res.json().catch(() => ({}));
 
       if (!res.ok) {
-        return new Response(
-          JSON.stringify({ error: data.error || "SerpApi flights search error", fallback: true }),
-          { status: 200, headers: { ...CORS, "Content-Type": "application/json" } }
+        return jsonResponse(
+          { error: data.error || "SerpApi flights search error" },
+          res.status === 429 || res.status >= 500 ? 503 : 502,
         );
       }
 
@@ -103,17 +146,27 @@ Deno.serve(async (req: Request) => {
 
       const flights = allFlights.map((item: any, idx: number) => {
         const firstFlight = item.flights?.[0] || {};
-        const lastFlight = item.flights?.[item.flights.length - 1] || firstFlight;
+        const lastFlight =
+          item.flights?.[item.flights.length - 1] || firstFlight;
         const airline = firstFlight.airline || "Airline";
         const flightNumber = firstFlight.flight_number || "";
         const depTime = firstFlight.departure_airport?.time || "08:00";
         const arrTime = lastFlight.arrival_airport?.time || "12:00";
-        const depAirport = firstFlight.departure_airport?.id || departure_id || "DEP";
-        const arrAirport = lastFlight.arrival_airport?.id || arrival_id || "ARR";
-        const totalDuration = item.total_duration ? `${Math.floor(item.total_duration / 60)}h ${item.total_duration % 60}m` : "2h 30m";
+        const depAirport =
+          firstFlight.departure_airport?.id || departure_id || "DEP";
+        const arrAirport =
+          lastFlight.arrival_airport?.id || arrival_id || "ARR";
+        const totalDuration = item.total_duration
+          ? `${Math.floor(item.total_duration / 60)}h ${item.total_duration % 60}m`
+          : "2h 30m";
         const stopsCount = (item.flights?.length || 1) - 1;
-        const stopsText = stopsCount === 0 ? "Nonstop" : `${stopsCount} stop${stopsCount > 1 ? "s" : ""}`;
-        const price = item.price ? `${currency === "MYR" ? "RM " : currency === "EUR" ? "€" : "$"}${item.price}` : "Check price";
+        const stopsText =
+          stopsCount === 0
+            ? "Nonstop"
+            : `${stopsCount} stop${stopsCount > 1 ? "s" : ""}`;
+        const price = item.price
+          ? `${currency === "MYR" ? "RM " : currency === "EUR" ? "€" : "$"}${item.price}`
+          : "Check price";
 
         return {
           id: `flight-serp-${idx}-${depAirport}-${arrAirport}`,
@@ -131,19 +184,24 @@ Deno.serve(async (req: Request) => {
           price,
           rawPrice: item.price || 0,
           currency: currency || "USD",
-          carbonEmission: item.carbon_emissions?.this_flight ? `${Math.round(item.carbon_emissions.this_flight / 1000)} kg CO2e` : null,
+          carbonEmission: item.carbon_emissions?.this_flight
+            ? `${Math.round(item.carbon_emissions.this_flight / 1000)} kg CO2e`
+            : null,
           extensions: item.extensions || [],
           note: `${airline} flight ${depAirport} → ${arrAirport}`,
         };
       });
 
-      return new Response(
-        JSON.stringify({
-          flights,
-          priceInsights: data.price_insights || null,
-        }),
-        { headers: { ...CORS, "Content-Type": "application/json" } }
-      );
+      const result = {
+        flights,
+        priceInsights: data.price_insights || null,
+      };
+      setCached(cacheKey, result);
+
+      return jsonResponse(result, 200, {
+        "Cache-Control": "private, max-age=300",
+        "X-Cache": "MISS",
+      });
     }
 
     if (type === "hotels" || type === "rentals") {
@@ -175,23 +233,41 @@ Deno.serve(async (req: Request) => {
       if (rating) params.set("rating", rating);
       if (amenities) params.set("amenities", amenities);
 
-      const res = await fetch(`https://serpapi.com/search.json?${params}`);
-      const data = await res.json();
+      const res = await fetch(`https://serpapi.com/search.json?${params}`, {
+        signal: AbortSignal.timeout(15_000),
+      });
+      const data = await res.json().catch(() => ({}));
 
       if (!res.ok) {
-        return new Response(
-          JSON.stringify({ error: data.error || "SerpApi hotels search error", fallback: true }),
-          { status: 200, headers: { ...CORS, "Content-Type": "application/json" } }
+        return jsonResponse(
+          { error: data.error || "SerpApi hotels search error" },
+          res.status === 429 || res.status >= 500 ? 503 : 502,
         );
       }
 
       const properties = (data.properties || []).map((item: any, idx: number) => {
-        const ratePerNight = item.rate_per_night?.lowest || item.rate_per_night?.extracted_lowest || item.price || "";
-        const numericPrice = typeof ratePerNight === "number" ? ratePerNight : parseInt(String(ratePerNight).replace(/[^0-9]/g, ""), 10) || 0;
-        const currencyPrefix = currency === "MYR" ? "RM " : currency === "EUR" ? "€" : "$";
-        const formattedPrice = numericPrice ? `${isRentals ? "Avg " : ""}${currencyPrefix}${numericPrice}` : ratePerNight || "Check rates";
-        const images = (item.images || []).map((img: any) => (typeof img === "string" ? img : img.thumbnail || img.original_image || "")).filter(Boolean);
-        const mainImage = images[0] || item.thumbnail || "/images/alfama.jpg";
+        const ratePerNight =
+          item.rate_per_night?.lowest ||
+          item.rate_per_night?.extracted_lowest ||
+          item.price ||
+          "";
+        const numericPrice =
+          typeof ratePerNight === "number"
+            ? ratePerNight
+            : parseInt(String(ratePerNight).replace(/[^0-9]/g, ""), 10) || 0;
+        const currencyPrefix =
+          currency === "MYR" ? "RM " : currency === "EUR" ? "€" : "$";
+        const formattedPrice = numericPrice
+          ? `${isRentals ? "Avg " : ""}${currencyPrefix}${numericPrice}`
+          : ratePerNight || "Check rates";
+        const images = (item.images || [])
+          .map((img: any) =>
+            typeof img === "string"
+              ? img
+              : img.thumbnail || img.original_image || "",
+          )
+          .filter(Boolean);
+        const mainImage = images[0] || item.thumbnail || "";
 
         return {
           id: `stay-serp-${type}-${idx}`,
@@ -203,9 +279,10 @@ Deno.serve(async (req: Request) => {
           rawPrice: numericPrice,
           currency: currency || "USD",
           img: mainImage,
-          images: images.length > 0 ? images : [mainImage],
+          images: images.length > 0 ? images : mainImage ? [mainImage] : [],
           area: item.neighborhood || item.location || "",
-          dealBadge: item.deal || (item.overall_rating >= 4.5 ? "GREAT PRICE" : null),
+          dealBadge:
+            item.deal || (item.overall_rating >= 4.5 ? "GREAT PRICE" : null),
           amenities: item.amenities || [],
           specs: isRentals
             ? {
@@ -215,31 +292,32 @@ Deno.serve(async (req: Request) => {
                 bathrooms: 1,
               }
             : null,
-          note: item.description || (isRentals ? "Entire rental unit with modern amenities" : `${item.hotel_class || 3}-star property with quality service`),
+          note:
+            item.description ||
+            (isRentals
+              ? "Entire rental unit with modern amenities"
+              : `${item.hotel_class || 3}-star property with quality service`),
           link: item.link || "",
         };
       });
 
-      return new Response(
-        JSON.stringify({
-          properties,
-          total: properties.length,
-        }),
-        { headers: { ...CORS, "Content-Type": "application/json" } }
-      );
+      const result = {
+        properties,
+        total: properties.length,
+      };
+      setCached(cacheKey, result);
+
+      return jsonResponse(result, 200, {
+        "Cache-Control": "private, max-age=300",
+        "X-Cache": "MISS",
+      });
     }
 
-    return new Response(JSON.stringify({ error: `Unknown type '${type}'` }), {
-      status: 400,
-      headers: { ...CORS, "Content-Type": "application/json" },
-    });
-  } catch (err: any) {
-    return new Response(
-      JSON.stringify({ error: err?.message || String(err), fallback: true }),
-      {
-        status: 200,
-        headers: { ...CORS, "Content-Type": "application/json" },
-      }
+    return jsonResponse({ error: `Unknown type '${type}'` }, 400);
+  } catch (err) {
+    return jsonResponse(
+      { error: err instanceof Error ? err.message : String(err) },
+      502,
     );
   }
 });

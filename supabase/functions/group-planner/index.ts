@@ -1,10 +1,16 @@
 import "jsr:@supabase/functions-js/edge-runtime.d.ts";
-
-const CORS = {
-  "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Headers":
-    "authorization, x-client-info, apikey, content-type",
-};
+import {
+  createAdminClient,
+  handleCors,
+  jsonResponse,
+  requireAuth,
+  resolveSecretKey,
+} from "../_shared/auth.ts";
+import {
+  callGemini,
+  compactJson,
+  stripJsonFence,
+} from "../_shared/gemini.ts";
 
 const CATEGORIES = [
   "food",
@@ -21,18 +27,7 @@ const PHOTO_BUCKET = "trip-photos";
 const EVIDENCE_CAP = 12;
 const MIN_STOPS_PER_DAY = 2;
 const MAX_STOPS_PER_DAY = 6;
-
-// Same ordering as generate-trip, from a live probe of this project's key.
-const GEMINI_MODELS = [
-  "gemini-flash-lite-latest",
-  "gemini-3.8-flash",
-  "gemini-3.6-flash",
-  "gemini-flash-latest",
-  "gemini-3.5-flash",
-];
-
-const GEMINI_TIMEOUT_MS = 45_000;
-const GEMINI_PER_MODEL_ATTEMPTS = 2;
+const OPTIMIZE_MAX_COORDS = 12;
 
 type SummaryRow = {
   user_id: string;
@@ -88,8 +83,6 @@ type GroupProfile = {
   }[];
   hard_constraints: string[];
   recommended_balance: Record<string, string>;
-  // Derived deterministically from the members' paces, not asked of the model.
-  // The scheduler uses it to pick start-of-day and stop length.
   trip_style: string;
 };
 
@@ -115,184 +108,279 @@ type PlanDay = {
   stops: PlanStop[];
 };
 
-function json(body: unknown, status = 200): Response {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: { ...CORS, "Content-Type": "application/json" },
-  });
+// ---- Deterministic day scheduler (mirrors src/lib/scheduler.js) -----------
+
+const DAY_BOUNDS: Record<string, { startMin: number; endMin: number; scale: number }> = {
+  fast: { startMin: 8 * 60 + 30, endMin: 20 * 60, scale: 0.9 },
+  balanced: { startMin: 9 * 60, endMin: 19 * 60, scale: 1 },
+  relaxed: { startMin: 10 * 60, endMin: 18 * 60 + 30, scale: 1.15 },
+};
+
+const CATEGORY_DURATION_MIN: Record<string, number> = {
+  food: 60,
+  culture: 90,
+  nature: 75,
+  shopping: 60,
+  nightlife: 90,
+  wellness: 60,
+};
+
+const MODE_SPEED_MPS: Record<string, number> = {
+  walking: 1.35,
+  driving: 8.3,
+};
+
+function formatClock(minutesSinceMidnight: number): string {
+  const clamped = Math.max(0, Math.min(23 * 60 + 59, Math.round(minutesSinceMidnight)));
+  const hours = Math.floor(clamped / 60);
+  const minutes = clamped % 60;
+  return `${String(hours).padStart(2, "0")}:${String(minutes).padStart(2, "0")}`;
 }
 
-function resolveSecretKey(): string | null {
-  const secretKeys = Deno.env.get("SUPABASE_SECRET_KEYS");
-  if (secretKeys) {
-    try {
-      const parsed = JSON.parse(secretKeys);
-      if (parsed?.default) return parsed.default;
-    } catch {
-      // Malformed JSON falls through to the legacy key.
-    }
+function haversineMeters(
+  a: { lat: number | null; lng: number | null } | undefined,
+  b: { lat: number | null; lng: number | null } | undefined,
+): number {
+  if (!a || !b) return 0;
+  if (typeof a.lat !== "number" || typeof a.lng !== "number") return 0;
+  if (typeof b.lat !== "number" || typeof b.lng !== "number") return 0;
+
+  const R = 6371000;
+  const toRad = (deg: number) => (deg * Math.PI) / 180;
+  const dLat = toRad(b.lat - a.lat);
+  const dLng = toRad(b.lng - a.lng);
+  const lat1 = toRad(a.lat);
+  const lat2 = toRad(b.lat);
+
+  const h =
+    Math.sin(dLat / 2) ** 2 +
+    Math.cos(lat1) * Math.cos(lat2) * Math.sin(dLng / 2) ** 2;
+
+  return Math.round(2 * R * Math.asin(Math.sqrt(h)));
+}
+
+function stopDurationMinutes(
+  stop: { estimatedDuration?: number | null; category?: string },
+  paceScale = 1,
+): number {
+  const recorded =
+    typeof stop.estimatedDuration === "number" &&
+    Number.isFinite(stop.estimatedDuration) &&
+    stop.estimatedDuration > 0
+      ? stop.estimatedDuration
+      : null;
+  const base = recorded ?? CATEGORY_DURATION_MIN[stop.category || ""] ?? 75;
+  const scaled = base * paceScale;
+  return Math.round(Math.min(Math.max(scaled, 20), 180) / 5) * 5;
+}
+
+function scheduleDay(args: {
+  stops: {
+    id: string;
+    name: string;
+    category: string;
+    area: string;
+    description: string;
+    img: string;
+    lat: number | null;
+    lng: number | null;
+    estimatedDuration: number | null;
+    rating: number | null;
+    why: string;
+  }[];
+  legs: { distanceMeters: number; durationSec: number }[];
+  transportMode: "walking" | "driving";
+  pace: "fast" | "balanced" | "relaxed";
+}) {
+  const { stops: ordered, legs, transportMode, pace } = args;
+  const bounds = DAY_BOUNDS[pace] || DAY_BOUNDS.balanced;
+  const scale = bounds.scale;
+
+  if (ordered.length === 0) {
+    return {
+      stops: [],
+      startTime: formatClock(bounds.startMin),
+      endTime: formatClock(bounds.startMin),
+      totalMinutes: 0,
+      travelMinutes: 0,
+      overflow: false,
+    };
   }
-  return Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") || null;
-}
 
-/** Minimal PostgREST client bound to the service role, which bypasses RLS. */
-function adminClient(supabaseUrl: string, secretKey: string) {
-  const headers = {
-    apikey: secretKey,
-    Authorization: `Bearer ${secretKey}`,
-    "Content-Type": "application/json",
-  };
+  const dayStart = bounds.startMin;
 
-  const get = async (path: string) => {
-    const res = await fetch(`${supabaseUrl}/rest/v1/${path}`, { headers });
-    if (!res.ok) {
-      throw new Error(`GET ${path} failed: ${res.status} ${await res.text().catch(() => "")}`);
+  const legFor = (index: number) => {
+    const provided = legs[index];
+    if (provided) {
+      const distance = Number.isFinite(provided.distanceMeters)
+        ? Math.round(provided.distanceMeters)
+        : 0;
+      const durationSec = Number.isFinite(provided.durationSec)
+        ? provided.durationSec
+        : 0;
+      if (distance > 0 || durationSec > 0) {
+        return {
+          distanceMeters: distance,
+          durationMin: Math.max(durationSec > 0 ? 1 : 0, Math.ceil(durationSec / 60)),
+          estimated: false,
+        };
+      }
     }
-    return await res.json();
+
+    const from = ordered[index];
+    const to = ordered[index + 1];
+    const distance = haversineMeters(from, to);
+    const speed = MODE_SPEED_MPS[transportMode] || MODE_SPEED_MPS.walking;
+    const durationMin = Math.max(
+      distance > 0 ? 1 : 0,
+      Math.ceil((distance * 1.25) / speed / 60),
+    );
+    return { distanceMeters: distance, durationMin, estimated: true };
   };
+
+  let cursor = dayStart;
+  let travelMinutes = 0;
+  let overflow = false;
+
+  const legTimes = ordered.map((_, index) => (index > 0 ? legFor(index - 1) : null));
+
+  const scheduled = ordered.map((stop, index) => {
+    const incoming = legTimes[index];
+    if (incoming) {
+      cursor += incoming.durationMin;
+      travelMinutes += incoming.durationMin;
+    }
+
+    const durationMin = stopDurationMinutes(stop, scale);
+    const startMin = cursor;
+    const endMin = cursor + durationMin;
+    cursor = endMin;
+
+    const late = endMin > bounds.endMin;
+    if (late) overflow = true;
+
+    const isFood = stop.category === "food";
+    const lunch = isFood && startMin >= 11 * 60 && startMin < 14 * 60;
+
+    return {
+      ...stop,
+      t: formatClock(startMin),
+      end: formatClock(endMin),
+      durationMin,
+      leg: index < ordered.length - 1 ? legTimes[index + 1] : null,
+      lunch,
+      late,
+    };
+  });
 
   return {
-    headers,
-    get,
-    async upsertPlan(row: Record<string, unknown>) {
-      const res = await fetch(
-        `${supabaseUrl}/rest/v1/trip_plans?on_conflict=trip_id`,
-        {
-          method: "POST",
-          headers: {
-            ...headers,
-            Prefer: "resolution=merge-duplicates,return=representation",
-          },
-          body: JSON.stringify(row),
-        },
-      );
-      if (!res.ok) {
-        throw new Error(`Plan upsert failed: ${res.status} ${await res.text().catch(() => "")}`);
-      }
-      return (await res.json())?.[0] ?? null;
-    },
-    async updatePlan(tripId: string, patch: Record<string, unknown>) {
-      const res = await fetch(
-        `${supabaseUrl}/rest/v1/trip_plans?trip_id=eq.${encodeURIComponent(tripId)}`,
-        { method: "PATCH", headers, body: JSON.stringify(patch) },
-      );
-      if (!res.ok) {
-        console.warn(`[group-planner] Plan update failed: ${res.status} ${await res.text().catch(() => "")}`);
-        return false;
-      }
-      return true;
-    },
-    async updateTrip(tripId: string, patch: Record<string, unknown>) {
-      const res = await fetch(
-        `${supabaseUrl}/rest/v1/trips?id=eq.${encodeURIComponent(tripId)}`,
-        { method: "PATCH", headers, body: JSON.stringify(patch) },
-      );
-      if (!res.ok) {
-        console.warn(`[group-planner] Trip update failed: ${res.status} ${await res.text().catch(() => "")}`);
-        return false;
-      }
-      return true;
-    },
+    stops: scheduled,
+    startTime: formatClock(dayStart),
+    endTime: formatClock(cursor),
+    totalMinutes: cursor - dayStart,
+    travelMinutes,
+    overflow,
   };
 }
 
 /**
- * Calls Gemini with model fallback and bounded retries, returning the raw
- * text of the first non-empty answer. Throws with a per-model diagnostic when
- * every model fails, so a failure report says whether the cause was quota,
- * availability, or capacity.
+ * Calls Mapbox Optimization API once per day and extracts stop order, route
+ * geometry, and per-leg distance/duration directly from `trips[0]` (zero
+ * redundant Directions API calls).
  */
-async function callGemini(
-  apiKey: string,
-  systemInstruction: string,
-  userPrompt: string,
-  maxOutputTokens: number,
-): Promise<string> {
-  const perModel: string[] = [];
-  let lastErrorBody = "";
+async function optimizeAndRouteDay(
+  day: PlanDay,
+  mapboxToken: string,
+  pace: "fast" | "balanced" | "relaxed",
+) {
+  const stops = Array.isArray(day.stops) ? day.stops : [];
+  let ordered = stops;
+  let geometry: unknown = null;
+  let legs: { distanceMeters: number; durationSec: number }[] = [];
 
-  for (const model of GEMINI_MODELS) {
-    let lastStatus = "no attempt";
-
-    for (let attempt = 1; attempt <= GEMINI_PER_MODEL_ATTEMPTS; attempt++) {
-      try {
-        const res = await fetch(
-          `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`,
-          {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            signal: AbortSignal.timeout(GEMINI_TIMEOUT_MS),
-            body: JSON.stringify({
-              system_instruction: { parts: [{ text: systemInstruction }] },
-              contents: [{ role: "user", parts: [{ text: userPrompt }] }],
-              generationConfig: {
-                temperature: 0.3,
-                maxOutputTokens,
-                responseMimeType: "application/json",
-              },
-            }),
-          },
-        );
-
-        if (!res.ok) {
-          const body = await res.text().catch(() => "");
-          lastErrorBody = body;
-          console.warn(`[group-planner] ${model} attempt ${attempt}: ${res.status} ${body.slice(0, 160)}`);
-
-          const quota = res.status === 429 && body.toLowerCase().includes("billing");
-          if (res.status === 404 || res.status === 403 || quota) {
-            lastStatus = `${res.status === 429 ? "out of quota" : "unavailable"} (${res.status})`;
-            break;
-          }
-          if (res.status === 429 || res.status === 503 || res.status === 500) {
-            lastStatus = `overloaded after ${attempt} attempt(s) (${res.status})`;
-            if (attempt < GEMINI_PER_MODEL_ATTEMPTS) {
-              await new Promise((r) => setTimeout(r, 1000 * Math.pow(2, attempt - 1)));
-              continue;
-            }
-            break;
-          }
-          lastStatus = `error ${res.status}`;
-          break;
-        }
-
-        const data = await res.json();
-        const text = data?.candidates?.[0]?.content?.parts?.[0]?.text ?? "";
-        if (text.trim().length > 0) {
-          console.log(`[group-planner] Gemini answered via ${model}`);
-          return text;
-        }
-        lastStatus = "returned an empty response";
-      } catch (err) {
-        lastStatus = `exception: ${String(err).slice(0, 80)}`;
-        console.warn(`[group-planner] ${model} attempt ${attempt} threw:`, err);
-      }
-    }
-
-    if (lastStatus.startsWith("out of quota") || lastStatus.startsWith("unavailable")) {
-      perModel.push(`${model}: ${lastStatus}`);
-      continue;
-    }
-    perModel.push(`${model}: ${lastStatus}`);
-  }
-
-  throw new Error(
-    `Gemini unavailable across ${GEMINI_MODELS.length} models. ` +
-      `Per-model: ${perModel.join(" | ")}. Last response: ${lastErrorBody.slice(0, 300)}`,
+  const validCoords = stops.every(
+    (s) => typeof s.lat === "number" && typeof s.lng === "number",
   );
+
+  if (stops.length >= 2 && stops.length <= OPTIMIZE_MAX_COORDS && validCoords) {
+    const coords = stops.map((s) => `${s.lng},${s.lat}`).join(";");
+    const profile = day.transport_mode === "driving" ? "driving" : "walking";
+    const url =
+      `https://api.mapbox.com/optimized-trips/v1/mapbox/${profile}/${coords}` +
+      `?roundtrip=false&source=first&destination=last&geometries=geojson&overview=full&access_token=${mapboxToken}`;
+
+    try {
+      const res = await fetch(url, { signal: AbortSignal.timeout(10_000) });
+      if (res.ok) {
+        const data = await res.json();
+        const waypoints = data?.waypoints;
+        if (Array.isArray(waypoints) && waypoints.length === stops.length) {
+          const order = waypoints
+            .map((wp: { waypoint_index?: number }, inputIndex: number) => ({
+              inputIndex,
+              position: Number.isFinite(wp?.waypoint_index)
+                ? (wp.waypoint_index as number)
+                : inputIndex,
+            }))
+            .sort((a, b) => a.position - b.position)
+            .map((entry) => entry.inputIndex);
+
+          if (order.length === stops.length) {
+            ordered = order.map((idx) => stops[idx]);
+          }
+        }
+
+        const trip0 = data?.trips?.[0];
+        if (trip0) {
+          geometry = trip0.geometry || null;
+          legs = Array.isArray(trip0.legs)
+            ? trip0.legs.map((leg: { distance?: number; duration?: number }) => ({
+                distanceMeters: Number.isFinite(leg?.distance) ? (leg.distance as number) : 0,
+                durationSec: Number.isFinite(leg?.duration) ? (leg.duration as number) : 0,
+              }))
+            : [];
+        }
+      }
+    } catch (err) {
+      console.warn(`[group-planner] Mapbox optimization failed for day ${day.day_index}:`, err);
+    }
+  }
+
+  const schedule = scheduleDay({
+    stops: ordered.map((s) => ({
+      id: s.card_id,
+      name: s.name,
+      category: s.category,
+      area: s.area,
+      description: s.description,
+      img: s.img,
+      lat: s.lat,
+      lng: s.lng,
+      estimatedDuration: s.estimated_duration_min,
+      rating: s.rating,
+      why: s.why,
+    })),
+    legs,
+    transportMode: day.transport_mode,
+    pace,
+  });
+
+  return {
+    day_index: day.day_index,
+    date: day.date,
+    title: day.title,
+    transport_mode: day.transport_mode,
+    geometry,
+    startTime: schedule.startTime,
+    endTime: schedule.endTime,
+    totalMinutes: schedule.totalMinutes,
+    travelMinutes: schedule.travelMinutes,
+    overflow: schedule.overflow,
+    stops: schedule.stops,
+  };
 }
 
-function stripJsonFence(raw: string): string {
-  let cleaned = raw.replace(/^```(?:json)?|```$/g, "").trim();
-  if (!cleaned.startsWith("{") && !cleaned.startsWith("[")) {
-    const objStart = cleaned.indexOf("{");
-    const arrStart = cleaned.indexOf("[");
-    const start = objStart >= 0 && (arrStart < 0 || objStart < arrStart) ? objStart : arrStart;
-    const end = start >= 0 && cleaned[start] === "{" ? cleaned.lastIndexOf("}") : cleaned.lastIndexOf("]");
-    if (start >= 0 && end > start) cleaned = cleaned.slice(start, end + 1);
-  }
-  return cleaned;
-}
+// ---- Helpers --------------------------------------------------------------
 
 function toStringArray(value: unknown, cap = 10): string[] {
   if (!Array.isArray(value)) return [];
@@ -304,7 +392,9 @@ function toStringArray(value: unknown, cap = 10): string[] {
 }
 
 function categoryOf(card: CardRow): Category {
-  return CATEGORIES.includes(card.category as Category) ? (card.category as Category) : "culture";
+  return CATEGORIES.includes(card.category as Category)
+    ? (card.category as Category)
+    : "culture";
 }
 
 function photoUrl(supabaseUrl: string, card: CardRow): string {
@@ -318,8 +408,12 @@ function deriveTripStyle(summaries: SummaryRow[]): string {
   const paces = summaries.map((s) => (s.pace || "").toLowerCase()).filter(Boolean);
   if (paces.length === 0) return "balanced";
 
-  const slow = paces.filter((p) => p.includes("slow") || p.includes("relax") || p.includes("leisur")).length;
-  const fast = paces.filter((p) => p.includes("fast") || p.includes("packed") || p.includes("active")).length;
+  const slow = paces.filter(
+    (p) => p.includes("slow") || p.includes("relax") || p.includes("leisur"),
+  ).length;
+  const fast = paces.filter(
+    (p) => p.includes("fast") || p.includes("packed") || p.includes("active"),
+  ).length;
 
   if (slow >= Math.ceil(paces.length * 0.6)) return "relaxed";
   if (fast >= Math.ceil(paces.length * 0.6)) return "fast-paced";
@@ -350,12 +444,6 @@ function labelFor(category: string): string {
     : "Attractions";
 }
 
-/**
- * Deterministic "Why this plan?" answers, computed from the same tallies the
- * agents trust. The model writes per-stop `why` lines; these aggregate reasons
- * are counted, not generated, so the summary card can never disagree with the
- * evidence underneath it.
- */
 function buildRationale(args: {
   summaries: SummaryRow[];
   memberCount: number;
@@ -420,7 +508,7 @@ function buildRationale(args: {
       }
     }
     const liked = day.stops.find((stop) =>
-      cardTally.some((row) => row.name === stop.name && row.likes.length >= 2)
+      cardTally.some((row) => row.name === stop.name && row.likes.length >= 2),
     );
     if (liked) {
       const likes = cardTally.find((row) => row.name === liked.name)?.likes.length ?? 0;
@@ -432,7 +520,6 @@ function buildRationale(args: {
   return { bullets: bullets.slice(0, 5), days: dayNotes };
 }
 
-/** Max activities per day, if the planner stated one; clamped to safety bounds. */
 function maxStopsPerDay(groupProfile: GroupProfile): number {
   for (const constraint of groupProfile.hard_constraints || []) {
     const match = String(constraint).match(/(\d+)\s*(?:activities|stops|places)\s*(?:per day|\/day)?/i);
@@ -456,81 +543,148 @@ function isoDay(value: string | null | undefined): string | null {
   return d.toISOString().slice(0, 10);
 }
 
+const COMBINED_PLAN_SCHEMA = {
+  type: "OBJECT",
+  properties: {
+    group_profile: {
+      type: "OBJECT",
+      properties: {
+        group_priorities: { type: "ARRAY", items: { type: "STRING" } },
+        group_conflicts: {
+          type: "ARRAY",
+          items: {
+            type: "OBJECT",
+            properties: {
+              topic: { type: "STRING" },
+              members_a: { type: "ARRAY", items: { type: "STRING" } },
+              members_b: { type: "ARRAY", items: { type: "STRING" } },
+              resolution: { type: "STRING" },
+            },
+            required: ["topic", "members_a", "members_b", "resolution"],
+          },
+        },
+        hard_constraints: { type: "ARRAY", items: { type: "STRING" } },
+        recommended_balance: {
+          type: "OBJECT",
+          properties: {
+            food: { type: "STRING", enum: ["high", "medium", "low"] },
+            culture: { type: "STRING", enum: ["high", "medium", "low"] },
+            nature: { type: "STRING", enum: ["high", "medium", "low"] },
+            shopping: { type: "STRING", enum: ["high", "medium", "low"] },
+            nightlife: { type: "STRING", enum: ["high", "medium", "low"] },
+            wellness: { type: "STRING", enum: ["high", "medium", "low"] },
+          },
+          required: ["food", "culture", "nature", "shopping", "nightlife", "wellness"],
+        },
+      },
+      required: [
+        "group_priorities",
+        "group_conflicts",
+        "hard_constraints",
+        "recommended_balance",
+      ],
+    },
+    days: {
+      type: "ARRAY",
+      items: {
+        type: "OBJECT",
+        properties: {
+          day_index: { type: "INTEGER" },
+          title: { type: "STRING" },
+          transport_mode: { type: "STRING", enum: ["walking", "driving"] },
+          stops: {
+            type: "ARRAY",
+            items: {
+              type: "OBJECT",
+              properties: {
+                card_id: { type: "STRING" },
+                why: { type: "STRING" },
+              },
+              required: ["card_id", "why"],
+            },
+          },
+        },
+        required: ["day_index", "title", "transport_mode", "stops"],
+      },
+    },
+  },
+  required: ["group_profile", "days"],
+};
+
 Deno.serve(async (req: Request) => {
-  if (req.method === "OPTIONS") return new Response("ok", { headers: CORS });
+  const cors = handleCors(req);
+  if (cors) return cors;
 
   const GEMINI_API_KEY = Deno.env.get("GEMINI_API_KEY");
   const SUPABASE_URL = Deno.env.get("SUPABASE_URL");
-  const SUPABASE_ANON_KEY = Deno.env.get("SUPABASE_ANON_KEY");
   const SECRET_KEY = resolveSecretKey();
+  const MAPBOX_TOKEN =
+    Deno.env.get("MAPBOX_ACCESS_TOKEN") || Deno.env.get("MAPBOX_TOKEN") || "";
 
-  if (!GEMINI_API_KEY) return json({ error: "GEMINI_API_KEY not configured" }, 500);
-  if (!SUPABASE_URL || !SUPABASE_ANON_KEY) {
-    return json({ error: "Supabase credentials not configured" }, 500);
-  }
-  if (!SECRET_KEY) return json({ error: "No service-role key available" }, 500);
+  if (!GEMINI_API_KEY) return jsonResponse({ error: "GEMINI_API_KEY not configured" }, 500);
+  if (!SUPABASE_URL) return jsonResponse({ error: "Supabase credentials not configured" }, 500);
+  if (!SECRET_KEY) return jsonResponse({ error: "No service-role key available" }, 500);
 
-  // Verify the JWT server-side and derive the caller from it; the body is
-  // never trusted for identity. Mirrors generate-trip.
-  const authHeader = req.headers.get("Authorization") || "";
-  const jwt = authHeader.replace(/^Bearer\s+/i, "");
-  if (!jwt) return json({ error: "Unauthorized" }, 401);
-
-  let userId: string;
-  try {
-    const userRes = await fetch(`${SUPABASE_URL}/auth/v1/user`, {
-      headers: { Authorization: `Bearer ${jwt}`, apikey: SUPABASE_ANON_KEY },
-    });
-    if (!userRes.ok) return json({ error: "Unauthorized" }, 401);
-    const userData = await userRes.json();
-    userId = userData.id;
-    if (!userId) throw new Error("no user id");
-  } catch {
-    return json({ error: "Unauthorized" }, 401);
-  }
+  const auth = await requireAuth(req);
+  if (!auth.ok) return auth.response;
+  const userId = auth.userId;
 
   let body: { tripId?: string; force?: boolean };
   try {
     body = await req.json();
   } catch {
-    return json({ error: "Invalid JSON body" }, 400);
+    return jsonResponse({ error: "Invalid JSON body" }, 400);
   }
 
   const tripId = (body.tripId || "").trim();
   const force = Boolean(body.force);
-  if (!tripId) return json({ error: "tripId is required" }, 400);
+  if (!tripId) return jsonResponse({ error: "tripId is required" }, 400);
 
-  const admin = adminClient(SUPABASE_URL, SECRET_KEY);
+  const admin = createAdminClient(SUPABASE_URL, SECRET_KEY);
+  const encTripId = encodeURIComponent(tripId);
 
   try {
-    // Membership is checked before anything else: a non-member must not be
-    // able to read summaries or trigger a generation for someone else's trip.
-    const memberships = await admin.get(
-      `trip_members?trip_id=eq.${encodeURIComponent(tripId)}&select=user_id,role`,
-    ) as { user_id: string; role: string }[];
+    // ---- Wave 1: Parallel DB reads (replaces 6 sequential roundtrips) ----
+    const [memberships, trips, existingPlans, summaries, deckLinks, swipes] =
+      await Promise.all([
+        admin.get<{ user_id: string; role: string }[]>(
+          `trip_members?trip_id=eq.${encTripId}&select=user_id,role`,
+        ),
+        admin.get<
+          {
+            id: string;
+            destination: string;
+            start_date: string | null;
+            end_date: string | null;
+            leader_id: string | null;
+          }[]
+        >(
+          `trips?id=eq.${encTripId}&select=id,destination,start_date,end_date,leader_id`,
+        ),
+        admin.get<Record<string, unknown>[]>(
+          `trip_plans?trip_id=eq.${encTripId}&select=*`,
+        ),
+        admin.get<SummaryRow[]>(
+          `preference_summaries?trip_id=eq.${encTripId}&select=*`,
+        ),
+        admin.get<{ deck_id: string }[]>(
+          `trip_deck_links?trip_id=eq.${encTripId}&select=deck_id`,
+        ),
+        admin.get<SwipeRow[]>(
+          `swipes?trip_id=eq.${encTripId}&select=user_id,card_name,direction,category`,
+        ),
+      ]);
 
     if (!memberships.some((m) => m.user_id === userId)) {
-      return json({ error: "You are not a member of this trip." }, 403);
+      return jsonResponse({ error: "You are not a member of this trip." }, 403);
     }
 
-    const trips = await admin.get(
-      `trips?id=eq.${encodeURIComponent(tripId)}&select=id,destination,start_date,end_date,leader_id`,
-    ) as { id: string; destination: string; start_date: string | null; end_date: string | null; leader_id: string | null }[];
-
     const trip = trips[0];
-    if (!trip) return json({ error: "Trip not found." }, 404);
+    if (!trip) return jsonResponse({ error: "Trip not found." }, 404);
 
-    const existingPlans = await admin.get(
-      `trip_plans?trip_id=eq.${encodeURIComponent(tripId)}&select=*`,
-    ) as Record<string, unknown>[];
     const existing = existingPlans[0];
-
-    if (
-      existing?.status === "ready" &&
-      existing?.candidate_pois &&
-      !force
-    ) {
-      return json({ tripId, status: "ready", generated: false });
+    if (existing?.status === "ready" && existing?.candidate_pois && !force) {
+      return jsonResponse({ tripId, status: "ready", generated: false });
     }
 
     if (
@@ -540,50 +694,73 @@ Deno.serve(async (req: Request) => {
       existing?.updated_at &&
       Date.now() - new Date(existing.updated_at as string).getTime() < 120_000
     ) {
-      return json({ tripId, status: "pending", generated: false });
+      return jsonResponse({ tripId, status: "pending", generated: false });
     }
 
-    // Building (or rebuilding) the shared plan is the leader's call. `force`
-    // must not become a way for any member to wipe a ready or confirmed plan.
     if (trip.leader_id !== userId) {
-      return json({ error: "Only the trip creator can build the group plan." }, 403);
+      return jsonResponse(
+        { error: "Only the trip creator can build the group plan." },
+        403,
+      );
     }
 
-    await admin.upsertPlan({
-      trip_id: tripId,
-      status: "pending",
-      error_message: null,
-      generated_by: userId,
-    });
+    const deckId = deckLinks[0]?.deck_id || null;
+    const memberIdsParam = memberships.map((m) => m.user_id).join(",");
 
-    // Freeze preferences the moment the build starts. The swipes trigger
-    // enforces this server-side; the client hides the deck as a courtesy.
-    await admin.updateTrip(tripId, { preferences_locked_at: new Date().toISOString() });
+    // ---- Wave 2: Claim plan, lock preferences, fetch profiles & cards ----
+    const [, , profileRows, cards] = await Promise.all([
+      admin.upsert(
+        "trip_plans?on_conflict=trip_id",
+        {
+          trip_id: tripId,
+          status: "pending",
+          error_message: null,
+          generated_by: userId,
+        },
+        false,
+      ),
+      admin
+        .patch(`trips?id=eq.${encTripId}`, {
+          preferences_locked_at: new Date().toISOString(),
+        })
+        .catch((err) => {
+          console.warn("[group-planner] Trip update failed:", err);
+          return false;
+        }),
+      memberIdsParam
+        ? admin.get<{ id: string; username: string }[]>(
+            `profiles?id=in.(${memberIdsParam})&select=id,username`,
+          )
+        : Promise.resolve([]),
+      deckId
+        ? admin.get<CardRow[]>(
+            `trip_cards?deck_id=eq.${encodeURIComponent(deckId)}&select=id,name,category,description,estimated_duration_min,rating,review_count,address_or_area,latitude,longitude,thumbnail_url,img_storage_path&order=position.asc`,
+          )
+        : Promise.resolve([]),
+    ]);
 
     const fail = async (message: string) => {
       console.error(`[group-planner] FAILED for trip ${tripId}: ${message}`);
-      await admin.updatePlan(tripId, { status: "failed", error_message: message.slice(0, 500) });
-      return json({ tripId, status: "failed", generated: true, error: message }, 200);
+      await admin
+        .patch(`trip_plans?trip_id=eq.${encTripId}`, {
+          status: "failed",
+          error_message: message.slice(0, 500),
+        })
+        .catch(() => {});
+      return jsonResponse(
+        { tripId, status: "failed", generated: true, error: message },
+        200,
+      );
     };
-
-    // ---- Layer 2: preference summaries -----------------------------------
-    const summaries = await admin.get(
-      `preference_summaries?trip_id=eq.${encodeURIComponent(tripId)}&select=*`,
-    ) as SummaryRow[];
 
     if (summaries.length === 0) {
       return await fail("No member has completed their preference analysis yet.");
     }
 
-    const profileRows = await admin.get(
-      `profiles?id=in.(${memberships.map((m) => m.user_id).join(",")})&select=id,username`,
-    ) as { id: string; username: string }[];
+    const usernameById = new Map(
+      profileRows.map((p) => [p.id, p.username || "Traveller"]),
+    );
 
-    const usernameById = new Map(profileRows.map((p) => [p.id, p.username || "Traveller"]));
-
-    // Force-continue: only members with a completed preference analysis are
-    // part of the plan. Everyone else stays a member -- they can read the plan
-    // and vote on it -- but they contribute no evidence.
     const summaryByUser = new Map(summaries.map((s) => [s.user_id, s]));
     const members: Member[] = memberships
       .map((m, index) => ({
@@ -592,39 +769,22 @@ Deno.serve(async (req: Request) => {
         username: usernameById.get(m.user_id) || `Member ${index + 1}`,
       }))
       .filter((m) => summaryByUser.has(m.user_id));
+
     if (members.length === 0) {
       return await fail("No member has completed their preference analysis yet.");
-    }
-
-    // ---- Deck cards: the candidate pool ----------------------------------
-    const deckLinks = await admin.get(
-      `trip_deck_links?trip_id=eq.${encodeURIComponent(tripId)}&select=deck_id`,
-    ) as { deck_id: string }[];
-    const deckId = deckLinks[0]?.deck_id || null;
-
-    let cards: CardRow[] = [];
-    if (deckId) {
-      cards = await admin.get(
-        `trip_cards?deck_id=eq.${encodeURIComponent(deckId)}&select=id,name,category,description,estimated_duration_min,rating,review_count,address_or_area,latitude,longitude,thumbnail_url,img_storage_path&order=position.asc`,
-      ) as CardRow[];
     }
 
     if (cards.length === 0) {
       return await fail("This trip has no swipe deck yet. Generate the deck first.");
     }
 
-    // ---- Layer 3: relevant swipe evidence --------------------------------
-    // Only swipes on cards that are in THIS trip's deck. The wider swipe
-    // history belongs to the preference agent; the group planner needs the
-    // evidence that is actually on the table.
+    // ---- Build evidence layers -------------------------------------------
     const deckNames = new Set(cards.map((c) => c.name));
-    const swipes = await admin.get(
-      `swipes?trip_id=eq.${encodeURIComponent(tripId)}&select=user_id,card_name,direction,category`,
-    ) as SwipeRow[];
-
     const relevantSwipes = swipes.filter((s) => deckNames.has(s.card_name));
     const includedUserIds = new Set(members.map((m) => m.user_id));
-    const includedSwipes = relevantSwipes.filter((s) => includedUserIds.has(s.user_id));
+    const includedSwipes = relevantSwipes.filter((s) =>
+      includedUserIds.has(s.user_id),
+    );
 
     const evidenceByUser = new Map<string, { liked: string[]; disliked: string[] }>();
     for (const member of members) {
@@ -633,17 +793,14 @@ Deno.serve(async (req: Request) => {
     for (const swipe of relevantSwipes) {
       const bucket = evidenceByUser.get(swipe.user_id);
       if (!bucket) continue;
-      const label = swipe.card_name;
-      if (swipe.direction === "like") bucket.liked.push(label);
-      else if (swipe.direction === "skip") bucket.disliked.push(label);
+      if (swipe.direction === "like") bucket.liked.push(swipe.card_name);
+      else if (swipe.direction === "skip") bucket.disliked.push(swipe.card_name);
     }
     for (const bucket of evidenceByUser.values()) {
       bucket.liked = [...new Set(bucket.liked)].slice(0, EVIDENCE_CAP);
       bucket.disliked = [...new Set(bucket.disliked)].slice(0, EVIDENCE_CAP);
     }
 
-    // Deterministic tallies: a flash model cannot count reliably, and the
-    // consensus signal is worth more than anything it could infer from prose.
     const likesByCardName = new Map<string, string[]>();
     const skipsByCardName = new Map<string, string[]>();
     for (const swipe of includedSwipes) {
@@ -671,6 +828,42 @@ Deno.serve(async (req: Request) => {
         skips: matching.filter((s) => s.direction === "skip").length,
       };
     }).filter((row) => row.likes > 0 || row.skips > 0);
+
+    const dayCount =
+      trip.start_date && trip.end_date
+        ? Math.max(
+            1,
+            Math.round(
+              (new Date(trip.end_date).getTime() - new Date(trip.start_date).getTime()) /
+                86_400_000,
+            ) + 1,
+          )
+        : 1;
+
+    const dayDates = Array.from({ length: dayCount }, (_, i) => {
+      if (!trip.start_date) return null;
+      const d = new Date(trip.start_date);
+      d.setDate(d.getDate() + i);
+      return d.toISOString().slice(0, 10);
+    });
+
+    const candidateCards = cards
+      .filter((c) => typeof c.latitude === "number" && typeof c.longitude === "number")
+      .map((c) => ({
+        card_id: c.id,
+        name: c.name,
+        category: categoryOf(c),
+        area: c.address_or_area || "",
+        duration_min: c.estimated_duration_min ?? null,
+        rating: c.rating ?? null,
+        description: (c.description || "").slice(0, 140),
+      }));
+
+    if (candidateCards.length === 0) {
+      return await fail(
+        "None of this trip's deck cards have coordinates, so no route can be built.",
+      );
+    }
 
     const layer1 = {
       destination: trip.destination,
@@ -706,81 +899,75 @@ Deno.serve(async (req: Request) => {
       layer3[member.username] = evidence;
     }
 
-    // ---- Gemini call A: Group Planner Agent ------------------------------
-    const plannerSystem = `You are the Group Planner Agent for a group travel planning application.
+    // ---- Single merged Gemini call (Group Profile + Itinerary) -----------
+    const combinedSystem = `You are the Group Planner & Itinerary Agent for a group travel planning application.
 
-You receive three layers of information:
+You receive:
 - Layer 1: trip-level constraints (destination, dates, member count, trip style).
 - Layer 2: each member's preference summary (priorities, interests, avoid, pace, dining, budget, insights).
-- Layer 3: relevant swipe evidence -- only the deck cards each member actually liked or disliked.
-- Precomputed tallies: exact per-place like/skip counts and per-category like/skip counts. Trust these numbers over your own reading; never recount.
+- Layer 3: relevant swipe evidence -- only deck cards each member liked or disliked.
+- Precomputed tallies: exact per-place and per-category like/skip counts. Trust these numbers over your own reading; never recount.
+- Candidate places: places with coordinates from the group's swipe deck.
 
-Your job is consensus, not a schedule. Decide WHAT the group should do and where the genuine friction is.
+Produce ONE JSON object containing BOTH \`group_profile\` and \`days\`.
 
-Return exactly one JSON object:
-{
-  "group_priorities": string[],
-  "group_conflicts": [
-    { "topic": string, "members_a": string[], "members_b": string[], "resolution": string }
-  ],
-  "hard_constraints": string[],
-  "recommended_balance": {
-    "food": "high" | "medium" | "low",
-    "culture": "high" | "medium" | "low",
-    "nature": "high" | "medium" | "low",
-    "shopping": "high" | "medium" | "low",
-    "nightlife": "high" | "medium" | "low",
-    "wellness": "high" | "medium" | "low"
-  }
-}
-
-Rules:
+Rules for \`group_profile\`:
 - group_priorities: 3-6 ranked themes that most of the group shares, grounded in the summaries and tallies.
-- group_conflicts: only genuine splits. A place liked by some and skipped by others is a conflict; opposite paces or dietary limits can also be conflicts. Name members by their exact display name from Layer 2/3. resolution must be a concrete compromise, not a platitude.
-- hard_constraints: at most 6 genuine limits (dietary needs, mobility, budget, strong exclusions, maximum activities per day if the evidence supports one). Phrase a cap as "maximum N activities per day" when applicable.
-- recommended_balance: the group's overall weighting across the six categories.
-- If the group agrees, return an empty conflicts array. Do not invent conflict.
-- Never propose places, days, times, or an itinerary. That is the Itinerary Agent's job.
-- Return valid JSON only. No markdown. No explanation outside the JSON object.`;
+- group_conflicts: only genuine splits (e.g. liked by some and skipped by others, opposite paces, dietary limits). Name members by exact display name from Layer 2/3. resolution must be a concrete compromise. If the group agrees, return [].
+- hard_constraints: at most 6 genuine limits (dietary needs, mobility, budget, strong exclusions, or "maximum N activities per day" when supported).
+- recommended_balance: weighting ("high" | "medium" | "low") across all 6 categories.
 
-    const plannerPrompt = `Layer 1 -- group-level constraints:
-${JSON.stringify(layer1, null, 2)}
+Rules for \`days\`:
+- Use ONLY \`card_id\` values from the candidate list. Never invent a place or id. Never repeat a card_id across days.
+- Return exactly one day object per requested day_index, starting at 0.
+- ${MIN_STOPS_PER_DAY}-${MAX_STOPS_PER_DAY} stops per day. Respect any "maximum N activities per day" constraint in hard_constraints.
+- Do NOT decide times, arrival order, travel durations, or distances — routing is computed from real map data afterwards.
+- Balance categories according to recommended_balance; include one food stop per day when a suitable candidate exists.
+- Group nearby candidates into the same day to minimise travel.
+- transport_mode: "walking" when stops are close together, "driving" when spread out.
+- "title": short 3-6 word name for the day.
+- "why": one short sentence tying the stop to the group profile or conflict resolution.
+- Return valid JSON only.`;
 
-Layer 2 -- preference summaries:
-${JSON.stringify(layer2, null, 2)}
+    const combinedPrompt = `L1:${compactJson(layer1)}
+L2:${compactJson(layer2)}
+L3:${compactJson(layer3)}
+PlaceTally:${compactJson(cardTally.slice(0, 20))}
+CategoryTally:${compactJson(categoryTally)}
+TripDays:${dayCount} (day_index: ${Array.from({ length: dayCount }, (_, i) => i).join(",")})
+Candidates:${compactJson(candidateCards)}
+Return the combined {group_profile,days} JSON now.`;
 
-Layer 3 -- relevant swipe evidence:
-${JSON.stringify(layer3, null, 2)}
+    const geminiResult = await callGemini({
+      apiKey: GEMINI_API_KEY,
+      systemInstruction: combinedSystem,
+      prompt: combinedPrompt,
+      temperature: 0.3,
+      maxOutputTokens: 6144,
+      responseSchema: COMBINED_PLAN_SCHEMA,
+      logPrefix: "[group-planner]",
+    });
 
-Per-place like/skip tallies (exact):
-${JSON.stringify(cardTally.slice(0, 20))}
-
-Per-category tallies (exact):
-${JSON.stringify(categoryTally)}
-
-Produce the group profile JSON now.`;
-
-    const plannerRaw = await callGemini(GEMINI_API_KEY, plannerSystem, plannerPrompt, 2048);
-
-    let plannerParsed: Record<string, unknown>;
+    let combinedParsed: Record<string, unknown>;
     try {
-      plannerParsed = JSON.parse(stripJsonFence(plannerRaw));
+      combinedParsed = JSON.parse(stripJsonFence(geminiResult.text));
     } catch {
       return await fail("Group Planner returned invalid JSON.");
     }
 
+    const plannerParsed = (combinedParsed.group_profile || {}) as Record<string, unknown>;
     const groupProfile: GroupProfile = {
       group_priorities: toStringArray(plannerParsed.group_priorities, 6),
       group_conflicts: Array.isArray(plannerParsed.group_conflicts)
         ? (plannerParsed.group_conflicts as Record<string, unknown>[])
-          .map((c) => ({
-            topic: typeof c.topic === "string" ? c.topic.trim() : "",
-            members_a: toStringArray(c.members_a, 8),
-            members_b: toStringArray(c.members_b, 8),
-            resolution: typeof c.resolution === "string" ? c.resolution.trim() : "",
-          }))
-          .filter((c) => c.topic.length > 0)
-          .slice(0, 5)
+            .map((c) => ({
+              topic: typeof c.topic === "string" ? c.topic.trim() : "",
+              members_a: toStringArray(c.members_a, 8),
+              members_b: toStringArray(c.members_b, 8),
+              resolution: typeof c.resolution === "string" ? c.resolution.trim() : "",
+            }))
+            .filter((c) => c.topic.length > 0)
+            .slice(0, 5)
         : [],
       hard_constraints: toStringArray(plannerParsed.hard_constraints, 6),
       recommended_balance: (() => {
@@ -795,94 +982,11 @@ Produce the group profile JSON now.`;
       trip_style: layer1.trip_style,
     };
 
-    // ---- Gemini call B: Itinerary Agent ----------------------------------
-    const dayCount = trip.start_date && trip.end_date
-      ? Math.max(
-        1,
-        Math.round(
-          (new Date(trip.end_date).getTime() - new Date(trip.start_date).getTime()) / 86400000,
-        ) + 1,
-      )
-      : 1;
-
-    const dayDates = Array.from({ length: dayCount }, (_, i) => {
-      if (!trip.start_date) return null;
-      const d = new Date(trip.start_date);
-      d.setDate(d.getDate() + i);
-      return d.toISOString().slice(0, 10);
-    });
-
-    const candidateCards = cards
-      .filter((c) => typeof c.latitude === "number" && typeof c.longitude === "number")
-      .map((c) => ({
-        card_id: c.id,
-        name: c.name,
-        category: categoryOf(c),
-        area: c.address_or_area || "",
-        duration_min: c.estimated_duration_min ?? null,
-        rating: c.rating ?? null,
-        description: (c.description || "").slice(0, 140),
-      }));
-
-    if (candidateCards.length === 0) {
-      return await fail("None of this trip's deck cards have coordinates, so no route can be built.");
-    }
-
-    const itinerarySystem = `You are the Itinerary Agent for a group travel planning application.
-
-You receive a group profile (priorities, conflicts, hard constraints, recommended balance) and a list of candidate places drawn from the group's own swipe deck. You decide which places the group visits and on which day.
-
-You do NOT decide times, arrival order, travel durations, or distances. Routing is computed by a separate engine from real map data after you answer.
-
-Return exactly one JSON object:
-{
-  "days": [
-    {
-      "day_index": 0,
-      "title": string,
-      "transport_mode": "walking" | "driving",
-      "stops": [ { "card_id": string, "why": string } ]
-    }
-  ]
-}
-
-Rules:
-- Use ONLY card_id values from the candidate list. Never invent a place or id.
-- Return exactly one day object per requested day_index, starting at 0.
-- ${MIN_STOPS_PER_DAY}-${MAX_STOPS_PER_DAY} stops per day. Respect any "maximum N activities per day" constraint in hard_constraints.
-- Balance categories across each day according to recommended_balance; when a member is conflicted about a place, include it only if the resolution supports it.
-- Include one food stop around midday on each day when a suitable candidate exists.
-- Group candidates in the same area into the same day to minimise travel.
-- transport_mode: "walking" when the day's candidates are close together, "driving" when they are spread out or the day includes a far exurb.
-- "title" is a short human name for the day (3-6 words), e.g. "Petronas Twin Towers & KLCC".
-- "why" is one short sentence tying the stop to the group profile (a priority or a conflict resolution). No times, no distances.
-- Return valid JSON only. No markdown. No explanation outside the JSON object.`;
-
-    const itineraryPrompt = `Group profile:
-${JSON.stringify(groupProfile, null, 2)}
-
-Trip length: ${dayCount} day${dayCount === 1 ? "" : "s"}
-Day indices requested: ${Array.from({ length: dayCount }, (_, i) => i).join(", ")}
-
-Candidate places (use these card_id values only):
-${JSON.stringify(candidateCards, null, 2)}
-
-Select activities and assign them to days. Return the JSON object now.`;
-
-    const itineraryRaw = await callGemini(GEMINI_API_KEY, itinerarySystem, itineraryPrompt, 4096);
-
-    let itineraryParsed: Record<string, unknown>;
-    try {
-      itineraryParsed = JSON.parse(stripJsonFence(itineraryRaw));
-    } catch {
-      return await fail("Itinerary Agent returned invalid JSON.");
-    }
-
-    const rawDays = Array.isArray(itineraryParsed.days)
-      ? (itineraryParsed.days as Record<string, unknown>[])
+    const rawDays = Array.isArray(combinedParsed.days)
+      ? (combinedParsed.days as Record<string, unknown>[])
       : [];
 
-    // ---- Validate and fill ----------------------------------------------
+    // ---- Validate and fill days ------------------------------------------
     const cardById = new Map(cards.map((c) => [c.id, c]));
     const usedCardIds = new Set<string>();
     const perDayCap = maxStopsPerDay(groupProfile);
@@ -907,14 +1011,19 @@ Select activities and assign them to days. Return the JSON object now.`;
 
     const days: PlanDay[] = Array.from({ length: dayCount }, (_, dayIndex) => {
       const raw = rawDays.find((d) => Number(d.day_index) === dayIndex) || {};
-      const rawStops = Array.isArray(raw.stops) ? (raw.stops as Record<string, unknown>[]) : [];
+      const rawStops = Array.isArray(raw.stops)
+        ? (raw.stops as Record<string, unknown>[])
+        : [];
 
       const stops: PlanStop[] = [];
       for (const rawStop of rawStops) {
         if (stops.length >= perDayCap) break;
         const cardId = typeof rawStop.card_id === "string" ? rawStop.card_id : "";
         if (!cardId || usedCardIds.has(cardId)) continue;
-        const stop = toStop(cardId, typeof rawStop.why === "string" ? rawStop.why.trim() : "");
+        const stop = toStop(
+          cardId,
+          typeof rawStop.why === "string" ? rawStop.why.trim() : "",
+        );
         if (!stop) continue;
         usedCardIds.add(cardId);
         stops.push(stop);
@@ -926,41 +1035,52 @@ Select activities and assign them to days. Return the JSON object now.`;
       return {
         day_index: dayIndex,
         date: dayDates[dayIndex],
-        title: typeof raw.title === "string" && raw.title.trim() ? raw.title.trim() : fallbackTitle,
+        title:
+          typeof raw.title === "string" && raw.title.trim()
+            ? raw.title.trim()
+            : fallbackTitle,
         transport_mode: transportMode,
         stops,
       };
     });
 
-    // Deterministic top-up: any day the agent under-filled gets unused cards,
-    // best-rated first, so a thin model answer does not produce an empty day.
     const affinityOf = (card: CardRow) => {
       const likes = (likesByCardName.get(card.name) || []).length;
       const skips = (skipsByCardName.get(card.name) || []).length;
       return (likes - skips) * 10 + (card.rating ?? 0);
     };
     const unusedPool = cards
-      .filter((c) => !usedCardIds.has(c.id) && typeof c.latitude === "number" && typeof c.longitude === "number")
+      .filter(
+        (c) =>
+          !usedCardIds.has(c.id) &&
+          typeof c.latitude === "number" &&
+          typeof c.longitude === "number",
+      )
       .sort((a, b) => affinityOf(b) - affinityOf(a));
 
     for (const day of days) {
-      while (day.stops.length < MIN_STOPS_PER_DAY && unusedPool.length > 0 && day.stops.length < perDayCap) {
+      while (
+        day.stops.length < MIN_STOPS_PER_DAY &&
+        unusedPool.length > 0 &&
+        day.stops.length < perDayCap
+      ) {
         const card = unusedPool.shift()!;
         usedCardIds.add(card.id);
-        const stop = toStop(card.id, "Fills out the day with a strong group-rated option.");
+        const stop = toStop(
+          card.id,
+          "Fills out the day with a strong group-rated option.",
+        );
         if (stop) day.stops.push(stop);
       }
     }
 
-    const unassigned = cards
+    const unassignedStops = cards
       .filter((c) => !usedCardIds.has(c.id))
-      .map((c) => toStop(c.id, ""));
-    const unassignedStops = unassigned.filter((s): s is PlanStop => s !== null);
+      .map((c) => toStop(c.id, ""))
+      .filter((s): s is PlanStop => s !== null);
 
     const candidatePois = { days, unassigned: unassignedStops };
 
-    // The reveal card's numbers, and the counts underneath "Why this plan?".
-    // Both are snapshots of what the analysis actually covered.
     const stats = {
       travellers: members.length,
       preferences: includedSwipes.length,
@@ -975,12 +1095,35 @@ Select activities and assign them to days. Return the JSON object now.`;
       days,
     });
 
-    await admin.updatePlan(tripId, {
+    // ---- Server-side Mapbox routing (all days in parallel) ---------------
+    let validatedPlan: Record<string, unknown> | null = null;
+    if (MAPBOX_TOKEN) {
+      const pace: "fast" | "balanced" | "relaxed" =
+        groupProfile.trip_style === "relaxed"
+          ? "relaxed"
+          : groupProfile.trip_style === "fast-paced"
+            ? "fast"
+            : "balanced";
+
+      const routedDays = await Promise.all(
+        days.map((day) => optimizeAndRouteDay(day, MAPBOX_TOKEN, pace)),
+      );
+
+      validatedPlan = {
+        version: 1,
+        generated_at: new Date().toISOString(),
+        pace,
+        days: routedDays,
+        unassigned: unassignedStops,
+      };
+    }
+
+    await admin.patch(`trip_plans?trip_id=eq.${encTripId}`, {
       status: "ready",
       error_message: null,
       group_profile: groupProfile,
       candidate_pois: candidatePois,
-      validated_plan: null,
+      validated_plan: validatedPlan,
       generated_by: userId,
       included_members: members.map((m) => m.user_id),
       stats,
@@ -992,27 +1135,29 @@ Select activities and assign them to days. Return the JSON object now.`;
 
     console.log(
       `[group-planner] Ready for trip ${tripId}: ${days.length} day(s), ` +
-        `${days.reduce((n, d) => n + d.stops.length, 0)} stops, ${unassignedStops.length} unassigned.`,
+        `${days.reduce((n, d) => n + d.stops.length, 0)} stops, ` +
+        `${unassignedStops.length} unassigned, routed=${validatedPlan !== null}.`,
     );
 
-    return json({
+    return jsonResponse({
       tripId,
       status: "ready",
       generated: true,
       groupProfile,
       days: days.length,
+      routed: validatedPlan !== null,
     });
   } catch (err) {
     console.error("[group-planner] unexpected error:", err);
     try {
-      await admin.updatePlan(tripId, {
+      await admin.patch(`trip_plans?trip_id=eq.${encTripId}`, {
         status: "failed",
         error_message: (err instanceof Error ? err.message : String(err)).slice(0, 500),
       });
     } catch {
       // The row may not exist; nothing more to do.
     }
-    return json(
+    return jsonResponse(
       { tripId, status: "failed", error: err instanceof Error ? err.message : String(err) },
       500,
     );
